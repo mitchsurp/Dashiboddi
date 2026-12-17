@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HA-Public-Dash</title>
+<title>Dashiboddi</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto:wght@300;400;500;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css">
@@ -506,6 +506,27 @@ let firstRender = true;
 
 function isActive(s) { return ACTIVE.has(s?.toLowerCase()); }
 function isSensor(eid) { return SENSOR_DOMAINS.has(eid?.split('.')[0]); }
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+function safeUrl(u) {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  if (s.startsWith('/') && !s.startsWith('//')) return s;
+  try {
+    const parsed = new URL(s);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : '';
+  } catch { return ''; }
+}
+function safeMdi(cls) {
+  const s = String(cls || '').trim();
+  return /^[a-z0-9\s_-]+$/i.test(s) ? s : '';
+}
 
 function parseValueUnit(state, attributes) {
   const unit = attributes?.unit_of_measurement || '';
@@ -532,15 +553,16 @@ function makeEntityCard(item, idx) {
   if (colorCard) {
     el.className = 'card color-card';
     el.style.setProperty('--card-fill', item.fillColor);
-    if (item.label) el.innerHTML = `<div class="card-label">${item.label}</div>`;
+    if (item.label) el.innerHTML = `<div class="card-label">${esc(item.label)}</div>`;
     el.addEventListener('click', ev => triggerAction(item.entity_id, el, ev));
     return el;
   }
 
   if (hasImage) {
+    const imgSrc = safeUrl(item.imageUrl);
     el.className = 'card has-image';
-    el.innerHTML = `<img src="${item.imageUrl}" alt="${item.label}" loading="lazy">
-      ${item.label ? `<div class="card-label">${item.label}</div>` : ''}`;
+    el.innerHTML = `${imgSrc ? `<img src="${esc(imgSrc)}" alt="${esc(item.label)}" loading="lazy">` : ''}
+      ${item.label ? `<div class="card-label">${esc(item.label)}</div>` : ''}`;
     if (!sensor) el.addEventListener('click', ev => triggerAction(item.entity_id, el, ev));
     else el.classList.add('no-action');
     return el;
@@ -551,20 +573,25 @@ function makeEntityCard(item, idx) {
   if (item.labelAlign === 'center') el.style.alignItems = 'center';
   else if (item.labelAlign === 'right') el.style.alignItems = 'flex-end';
 
-  const iconHtml = item.icon?.startsWith('mdi') ? `<span class="${item.icon}"></span>` : (item.icon || '');
+  const iconHtml = item.icon?.startsWith('mdi')
+    ? `<span class="${esc(safeMdi(item.icon))}"></span>`
+    : esc(item.icon || '');
   const iconHeaderHtml = iconHtml ? `<div class="card-header-row" style="justify-content:inherit"><div class="card-icon">${iconHtml}</div></div>` : '';
   
   const labelPos = item.labelPosition || 'default';
   const labelText = item.label || (sensor ? item.entity_id : '');
-  const labelHtml = labelText ? `<div class="${sensor ? 'card-top-label' : 'card-label'}" style="font-size:${item.fontSize||(sensor?13:14)}px;text-align:${item.labelAlign||'left'};width:100%">${labelText}</div>` : '';
+  const fontSize = parseInt(item.fontSize, 10) || (sensor ? 13 : 14);
+  const labelAlign = ['left','center','right'].includes(item.labelAlign) ? item.labelAlign : 'left';
+  const labelHtml = labelText ? `<div class="${sensor ? 'card-top-label' : 'card-label'}" style="font-size:${fontSize}px;text-align:${labelAlign};width:100%">${esc(labelText)}</div>` : '';
 
   let subHtml = '';
   if (item.sub_entity_id) {
     const { value: subVal, unit: subUnit } = parseValueUnit(item.sub_state, item.sub_attributes);
     const subBorderClass = item.sub_entity_border === false ? ' card-sub-no-border' : '';
-    subHtml = `<div class="card-sub${subBorderClass}" data-sub-eid="${item.sub_entity_id}" style="width:100%">
-      <span class="card-sub-label">${item.sub_entity_label !== undefined ? item.sub_entity_label : item.sub_entity_id.split('.')[1]}</span>
-      <span class="card-sub-value">${subVal}${subUnit}</span>
+    const subLabel = item.sub_entity_label !== undefined ? item.sub_entity_label : item.sub_entity_id.split('.')[1];
+    subHtml = `<div class="card-sub${subBorderClass}" data-sub-eid="${esc(item.sub_entity_id)}" style="width:100%">
+      <span class="card-sub-label">${esc(subLabel)}</span>
+      <span class="card-sub-value">${esc(subVal)}${esc(subUnit)}</span>
     </div>`;
   }
 
@@ -572,8 +599,8 @@ function makeEntityCard(item, idx) {
     const { value, unit } = parseValueUnit(item.state, item.attributes);
     const contentHtml = `
       <div class="card-value-row" style="justify-content:inherit;width:100%">
-        <span class="card-value" data-eid-val="${item.entity_id}">${value}</span>
-        ${unit ? `<span class="card-unit">${unit}</span>` : ''}
+        <span class="card-value" data-eid-val="${esc(item.entity_id)}">${esc(value)}</span>
+        ${unit ? `<span class="card-unit">${esc(unit)}</span>` : ''}
       </div>`;
     
     let html = '';
@@ -586,7 +613,7 @@ function makeEntityCard(item, idx) {
     }
     el.innerHTML = html + subHtml;
   } else {
-    const stateHtml = `<div class="card-state" style="text-align:inherit;width:100%">${item.state || ''}</div>`;
+    const stateHtml = `<div class="card-state" style="text-align:inherit;width:100%">${esc(item.state || '')}</div>`;
     
     let html = '';
     if (labelPos === 'top') {
@@ -608,9 +635,10 @@ function makeLinkCard(item, idx) {
   el.style.animationDelay = `${idx * 25}ms`;
 
   if (hasImage) {
+    const imgSrc = safeUrl(item.imageUrl);
     el.className = 'card has-image';
-    el.innerHTML = `<img src="${item.imageUrl}" alt="${item.label}" loading="lazy">
-      ${item.label ? `<div class="card-label">${item.label}</div>` : ''}`;
+    el.innerHTML = `${imgSrc ? `<img src="${esc(imgSrc)}" alt="${esc(item.label)}" loading="lazy">` : ''}
+      ${item.label ? `<div class="card-label">${esc(item.label)}</div>` : ''}`;
   } else {
     el.className = 'card link-card';
     el.style.justifyContent = item.contentJustify || 'flex-start';
@@ -618,26 +646,30 @@ function makeLinkCard(item, idx) {
     else if (item.labelAlign === 'right') el.style.alignItems = 'flex-end';
     
     let iconHtml;
-    if (item.favicon) {
-      iconHtml = `<img class="link-favicon" src="${item.favicon}" onerror="this.parentElement.innerHTML='🔗'" alt="">`;
+    const favSrc = safeUrl(item.favicon);
+    if (favSrc) {
+      iconHtml = `<img class="link-favicon" src="${esc(favSrc)}" onerror="this.parentElement.innerHTML='🔗'" alt="">`;
     } else {
-      iconHtml = item.icon?.startsWith('mdi') ? `<span class="${item.icon}"></span>` : (item.icon || '');
+      iconHtml = item.icon?.startsWith('mdi') ? `<span class="${esc(safeMdi(item.icon))}"></span>` : esc(item.icon || '');
     }
 
     let hostname = '';
     try { hostname = new URL(item.url||'https://').hostname; } catch {}
     
     const labelPos = item.labelPosition || 'default';
-    const labelHtml = `<div class="card-label" style="font-size:${item.fontSize||14}px;text-align:${item.labelAlign||item.textAlign||'left'};width:100%">${item.label}</div>`;
-    const hostHtml = `<div class="link-host" style="font-size:11px;color:var(--text-muted);font-family:var(--mono);text-align:inherit;width:100%">${hostname}</div>`;
+    const fontSize = parseInt(item.fontSize, 10) || 14;
+    const labelAlign = ['left','center','right'].includes(item.labelAlign || item.textAlign) ? (item.labelAlign || item.textAlign) : 'left';
+    const labelHtml = `<div class="card-label" style="font-size:${fontSize}px;text-align:${labelAlign};width:100%">${esc(item.label)}</div>`;
+    const hostHtml = `<div class="link-host" style="font-size:11px;color:var(--text-muted);font-family:var(--mono);text-align:inherit;width:100%">${esc(hostname)}</div>`;
 
     let subHtml = '';
     if (item.sub_entity_id) {
       const { value: subVal, unit: subUnit } = parseValueUnit(item.sub_state, item.sub_attributes);
       const subBorderClass = item.sub_entity_border === false ? ' card-sub-no-border' : '';
-      subHtml = `<div class="card-sub${subBorderClass}" data-sub-eid="${item.sub_entity_id}" style="width:100%">
-        <span class="card-sub-label">${item.sub_entity_label !== undefined ? item.sub_entity_label : item.sub_entity_id.split('.')[1]}</span>
-        <span class="card-sub-value">${sv}${su}</span>
+      const subLabel = item.sub_entity_label !== undefined ? item.sub_entity_label : item.sub_entity_id.split('.')[1];
+      subHtml = `<div class="card-sub${subBorderClass}" data-sub-eid="${esc(item.sub_entity_id)}" style="width:100%">
+        <span class="card-sub-label">${esc(subLabel)}</span>
+        <span class="card-sub-value">${esc(subVal)}${esc(subUnit)}</span>
       </div>`;
     }
 
@@ -656,8 +688,10 @@ function makeLinkCard(item, idx) {
 
   el.addEventListener('click', ev => {
     ripple(el, ev);
-    if (item.openNewTab !== false) window.open(item.url, '_blank', 'noopener');
-    else window.location.href = item.url;
+    const targetUrl = safeUrl(item.url);
+    if (!targetUrl) return;
+    if (item.openNewTab !== false) window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    else window.location.href = targetUrl;
   });
   return el;
 }
@@ -706,16 +740,16 @@ function makeGaugeCard(item, idx) {
               stroke-dashoffset="${offset}"
               style="transition: stroke-dashoffset 1s ease"/>
       </svg>
-      <span class="${iconClass} gauge-icon${generating ? ' generating' : ''}"></span>
+      <span class="${esc(safeMdi(iconClass) || 'mdi mdi-gauge')} gauge-icon${generating ? ' generating' : ''}"></span>
     </div>
     <div class="gauge-info">
       <div class="gauge-reading">
-        <span class="gauge-value${generating ? ' generating' : ''}" data-gauge-val="${item.entity_id}">${val > 0 ? Math.round(val).toLocaleString() : '0'}</span>
-        <span class="gauge-unit">${unit}</span>
+        <span class="gauge-value${generating ? ' generating' : ''}" data-gauge-val="${esc(item.entity_id)}">${val > 0 ? Math.round(val).toLocaleString() : '0'}</span>
+        <span class="gauge-unit">${esc(unit)}</span>
       </div>
       <div class="gauge-meta">
-        <span class="gauge-name">${item.label || 'Gauge'}</span>
-        <span class="gauge-pct" data-gauge-pct="${item.entity_id}">${(pct * 100).toFixed(0)}% of ${maxLabel}</span>
+        <span class="gauge-name">${esc(item.label || 'Gauge')}</span>
+        <span class="gauge-pct" data-gauge-pct="${esc(item.entity_id)}">${(pct * 100).toFixed(0)}% of ${esc(maxLabel)}</span>
       </div>
     </div>`;
 
@@ -825,8 +859,8 @@ function applyMeta(data) {
   titleEl.textContent = title;
   if (data.font) titleEl.style.fontFamily = data.font;
 
-  const bg = data.resolvedBg || data.bgImage || '';
-  document.body.style.backgroundImage = bg ? `url('${bg}')` : '';
+  const bg = safeUrl(data.resolvedBg || data.bgImage || '');
+  document.body.style.backgroundImage = bg ? `url('${bg.replace(/'/g, "\\'")}')` : '';
   document.body.classList.toggle('has-bg', !!bg);
   applyMode(data.colorMode);
 }
@@ -861,12 +895,10 @@ function ripple(card, ev) {
 async function triggerAction(eid, card, ev) {
   ripple(card, ev);
   try {
-    await fetch(`/api/public/action/${eid}`, { method: 'POST' });
+    await fetch(`/api/public/action/${encodeURIComponent(eid)}`, { method: 'POST' });
     setTimeout(poll, 400);
   } catch(e) { console.warn('Action failed:', e.message); }
 }
-
-function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 // ── Feedback ──────────────────────────────────────────────────────────────────
 function openFeedback() {
@@ -950,8 +982,8 @@ async function loadGuestbook() {
         <div class="gb-entry-text">${esc(e.text)}</div>
         <div class="gb-entry-footer">
           <span class="gb-entry-time">${gbFormatTime(e.ts)}</span>
-          <button class="gb-like-btn${isLiked ? ' liked' : ''}" onclick="gbLike('${e.id}',this)">
-            ♥ <span class="gb-like-count">${e.likes || 0}</span>
+          <button class="gb-like-btn${isLiked ? ' liked' : ''}" onclick="gbLike('${esc(e.id)}',this)">
+            ♥ <span class="gb-like-count">${Number(e.likes) || 0}</span>
           </button>
         </div>
       </div>`;

@@ -1,19 +1,106 @@
 const express   = require("express");
-const cors      = require("cors");
+const crypto    = require("crypto");
 const fs        = require("fs");
 const path      = require("path");
 const multer    = require("multer");
 const cron      = require("node-cron");
+const rateLimit = require("express-rate-limit");
 const fetch     = (...args) =>
   import("node-fetch").then(({ default: f }) => f(...args));
 
 const app = express();
-app.use(express.json({ limit: "10mb" }));
-app.use(cors());
+app.disable("x-powered-by");
+
+// Optional reverse proxy trust for accurate client IPs in rate limiting & feedback
+if (process.env.TRUST_PROXY) {
+  const tp = process.env.TRUST_PROXY;
+  app.set("trust proxy", tp === "true" ? 1 : (Number.isNaN(Number(tp)) ? tp : Number(tp)));
+}
+
+app.use(express.json({ limit: "2mb" }));
+
+// ── Security headers & optional explicit CORS ─────────────────────────────────
+const CORS_ORIGIN = (process.env.CORS_ORIGIN || "").trim();
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+
+  if (CORS_ORIGIN && req.headers.origin === CORS_ORIGIN) {
+    res.setHeader("Access-Control-Allow-Origin", CORS_ORIGIN);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+  }
+  next();
+});
 
 const CONFIG_PATH   = path.join("/data", "config.json");
 const FEEDBACK_PATH = path.join("/data", "feedback.json");
 const UPLOADS_DIR   = path.join("/data", "uploads");
+const BACKUPS_DIR   = path.join("/data", "backups");
+const MAX_FEEDBACK_ENTRIES = 500;
+
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+
+// ── Rate limiters ─────────────────────────────────────────────────────────────
+const feedbackLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many feedback submissions. Please try again later." },
+});
+
+const likeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests. Please try again later." },
+});
+
+const actionLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many actions. Please slow down." },
+});
+
+const adminLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many login attempts. Please try again later." },
+});
+
+// ── Validators ────────────────────────────────────────────────────────────────
+const ALLOWED_IMAGE_MIMES = new Map([
+  ["image/jpeg", ".jpg"],
+  ["image/png",  ".png"],
+  ["image/webp", ".webp"],
+  ["image/gif",  ".gif"],
+  ["image/avif", ".avif"],
+]);
+const ENTITY_ID_RE   = /^[a-z0-9_]+\.[a-z0-9_]+$/i;
+const IDENTIFIER_RE  = /^[a-z0-9_]+$/i;
+const BACKUP_FILE_RE = /^backup_[0-9TZ-]+\.json$/;
+const READONLY_DOMAINS = new Set(["sensor", "binary_sensor", "weather", "sun"]);
+
+function parseHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
 
 // ── Feedback helpers ──────────────────────────────────────────────────────────
 function loadFeedback() {
@@ -25,41 +112,49 @@ function saveFeedback(list) {
   fs.writeFileSync(FEEDBACK_PATH, JSON.stringify(list, null, 2));
 }
 
-// ... existing config helpers ...
-const BACKUPS_DIR  = path.join("/data", "backups");
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-fs.mkdirSync(BACKUPS_DIR, { recursive: true });
-
-// ── Multer: bg image uploads ──────────────────────────────────────────────────
+// ── Multer: bg image uploads (safe raster formats only — no SVG) ──────────────
 const imgStorage = multer.diskStorage({
   destination: (_, __, cb) => cb(null, UPLOADS_DIR),
   filename:    (_, file, cb) => {
-    const ext  = path.extname(file.originalname).toLowerCase() || ".jpg";
+    const ext = ALLOWED_IMAGE_MIMES.get(file.mimetype) || ".jpg";
     cb(null, `bg_${Date.now()}${ext}`);
   },
 });
 const uploadImg = multer({
   storage:    imgStorage,
-  limits:     { fileSize: 20 * 1024 * 1024 },
+  limits:     { fileSize: 20 * 1024 * 1024, files: 1 },
   fileFilter: (_, file, cb) =>
-    /^image\//.test(file.mimetype) ? cb(null, true) : cb(new Error("Images only")),
+    ALLOWED_IMAGE_MIMES.has(file.mimetype)
+      ? cb(null, true)
+      : cb(new Error("Only JPEG, PNG, WebP, GIF, and AVIF images are allowed")),
 });
 
 // ── Multer: import JSON uploads ───────────────────────────────────────────────
 const jsonStorage = multer.memoryStorage();
 const uploadJson  = multer({
   storage:    jsonStorage,
-  limits:     { fileSize: 5 * 1024 * 1024 },
+  limits:     { fileSize: 5 * 1024 * 1024, files: 1 },
   fileFilter: (_, file, cb) =>
     (file.mimetype === "application/json" || file.originalname.endsWith(".json"))
       ? cb(null, true) : cb(new Error("JSON files only")),
 });
 
-// ── Optional admin token ──────────────────────────────────────────────────────
+// ── Optional admin token (constant-time comparison) ───────────────────────────
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
+const ADMIN_TOKEN_HASH = ADMIN_TOKEN
+  ? crypto.createHash("sha256").update(ADMIN_TOKEN).digest()
+  : null;
+
+function isValidAdminHeader(authHeader) {
+  if (!ADMIN_TOKEN_HASH) return true;
+  if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) return false;
+  const candidate = authHeader.slice(7);
+  const candidateHash = crypto.createHash("sha256").update(candidate).digest();
+  return crypto.timingSafeEqual(candidateHash, ADMIN_TOKEN_HASH);
+}
+
 function requireAdmin(req, res, next) {
-  if (!ADMIN_TOKEN) return next();
-  if (req.headers["authorization"] === `Bearer ${ADMIN_TOKEN}`) return next();
+  if (isValidAdminHeader(req.headers["authorization"])) return next();
   res.status(401).json({ error: "Unauthorized" });
 }
 
@@ -71,7 +166,7 @@ function loadConfig() {
 }
 function saveConfig(cfg) {
   fs.mkdirSync("/data", { recursive: true });
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
 }
 
 // ── Backup helpers ────────────────────────────────────────────────────────────
@@ -85,7 +180,7 @@ function makeBackup() {
   fs.writeFileSync(file, JSON.stringify(safe, null, 2));
   // Keep only the 20 most recent backups
   const all = fs.readdirSync(BACKUPS_DIR)
-    .filter(f => f.startsWith("backup_") && f.endsWith(".json"))
+    .filter(f => BACKUP_FILE_RE.test(f))
     .sort();
   while (all.length > 20) {
     fs.unlinkSync(path.join(BACKUPS_DIR, all.shift()));
@@ -95,7 +190,7 @@ function makeBackup() {
 
 function listBackups() {
   return fs.readdirSync(BACKUPS_DIR)
-    .filter(f => f.startsWith("backup_") && f.endsWith(".json"))
+    .filter(f => BACKUP_FILE_RE.test(f))
     .sort()
     .reverse()
     .map(f => {
@@ -128,26 +223,47 @@ function applyCron(expression) {
 })();
 
 // ── Static: uploads & backups ─────────────────────────────────────────────────
-app.use("/uploads", express.static(UPLOADS_DIR));
+app.use("/uploads", express.static(UPLOADS_DIR, {
+  dotfiles: "deny",
+  setHeaders: (res) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+  },
+}));
 // Backups are served through an authenticated endpoint, not statically
 
 // ── Admin: upload bg image ────────────────────────────────────────────────────
-app.post("/api/admin/upload-bg", requireAdmin, uploadImg.single("bg"), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "No file received" });
-  const cfg = loadConfig() || {};
-  if (cfg.layout?.bgUpload && cfg.layout.bgUpload !== req.file.filename) {
-    const old = path.join(UPLOADS_DIR, cfg.layout.bgUpload);
-    if (fs.existsSync(old)) fs.unlinkSync(old);
-  }
-  res.json({ ok: true, url: `/uploads/${req.file.filename}`, filename: req.file.filename });
+app.post("/api/admin/upload-bg", requireAdmin, (req, res) => {
+  uploadImg.single("bg")(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message });
+    if (!req.file) return res.status(400).json({ error: "No file received" });
+    const cfg = loadConfig() || {};
+    if (cfg.layout?.bgUpload) {
+      const safeOld = path.basename(String(cfg.layout.bgUpload));
+      if (safeOld && safeOld !== req.file.filename && safeOld.startsWith("bg_")) {
+        const old = path.join(UPLOADS_DIR, safeOld);
+        if (fs.existsSync(old)) fs.unlinkSync(old);
+      }
+    }
+    res.json({ ok: true, url: `/uploads/${req.file.filename}`, filename: req.file.filename });
+  });
 });
 
 // ── Admin: login ──────────────────────────────────────────────────────────────
-app.post("/api/admin/login", requireAdmin, async (req, res) => {
-  const { haUrl, token, useExisting } = req.body;
-  if (!haUrl) return res.status(400).json({ error: "haUrl required" });
-  const base = haUrl.replace(/\/$/, "");
+app.post("/api/admin/login", adminLoginLimiter, requireAdmin, async (req, res) => {
+  const { haUrl, token, useExisting } = req.body || {};
+  const parsedUrl = parseHttpUrl(haUrl);
+  if (!parsedUrl) return res.status(400).json({ error: "Valid http(s) haUrl required" });
+  const base = parsedUrl.toString().replace(/\/$/, "");
   const cfg  = loadConfig() || {};
+
+  // Never send an existing HA token to a different origin (prevents SSRF token exfiltration)
+  if (!token && useExisting) {
+    const existingUrl = parseHttpUrl(cfg.haUrl);
+    if (!existingUrl || existingUrl.origin !== parsedUrl.origin) {
+      return res.status(400).json({ error: "Supply a new token when changing Home Assistant URL" });
+    }
+  }
+
   const effectiveToken = token || (useExisting ? cfg.token : null);
   if (!effectiveToken) return res.status(400).json({ error: "No token provided and none saved" });
   try {
@@ -191,30 +307,32 @@ app.get("/api/admin/services", requireAdmin, async (req, res) => {
     res.status(502).json({ error: e.message });
   }
 });
+
 // ── Admin: save layout ────────────────────────────────────────────────────────
 app.post("/api/admin/layout", requireAdmin, (req, res) => {
   const cfg = loadConfig();
   if (!cfg?.haUrl) return res.status(401).json({ error: "Not configured" });
-  const { items, gridCols, title, font, bgImage, bgUpload, analyticsCode, backupCron, colorMode, notifyEntity } = req.body;
+  const { items, gridCols, title, font, bgImage, bgUpload, analyticsCode, backupCron, colorMode, notifyEntity } = req.body || {};
+  const safeItems = Array.isArray(items) ? items : [];
   cfg.layout = {
-    items:         items || [],
-    gridCols:      gridCols || 3,
-    title:         title || "Home",
-    font:          font || "",
-    bgImage:       bgImage || "",
-    bgUpload:      bgUpload || "",
-    analyticsCode: analyticsCode || "",
-    colorMode:     colorMode || "dark",
-    notifyEntity:  notifyEntity || "",
+    items:         safeItems,
+    gridCols:      Number(gridCols) || 3,
+    title:         String(title || "Home"),
+    font:          String(font || ""),
+    bgImage:       String(bgImage || ""),
+    bgUpload:      bgUpload ? path.basename(String(bgUpload)) : "",
+    analyticsCode: String(analyticsCode || ""),
+    colorMode:     colorMode === "light" ? "light" : "dark",
+    notifyEntity:  String(notifyEntity || ""),
   };
-  cfg.exposedEntities = (items || []).filter(i => i.type === "entity");
+  cfg.exposedEntities = safeItems.filter(i => i.type === "entity");
   // Save and apply cron separately (not inside layout)
   if (backupCron !== undefined) {
-    cfg.backupCron = backupCron;
-    applyCron(backupCron);
+    cfg.backupCron = String(backupCron);
+    applyCron(cfg.backupCron);
   }
   saveConfig(cfg);
-  res.json({ ok: true, count: items.length });
+  res.json({ ok: true, count: safeItems.length });
 });
 
 // ── Admin: feedback management ────────────────────────────────────────────────
@@ -230,46 +348,50 @@ app.delete("/api/admin/feedback/:id", requireAdmin, (req, res) => {
 });
 
 // ── Public: submit feedback ───────────────────────────────────────────────────
-app.post("/api/public/feedback", async (req, res) => {
-  const { text } = req.body;
-  if (!text || text.length > 250) return res.status(400).json({ error: "Invalid text" });
+app.post("/api/public/feedback", feedbackLimiter, async (req, res) => {
+  const { text } = req.body || {};
+  if (typeof text !== "string") return res.status(400).json({ error: "Invalid text" });
+  const cleanText = text.trim();
+  if (!cleanText || cleanText.length > 250) return res.status(400).json({ error: "Invalid text" });
 
   const cfg = loadConfig();
   const feedback = {
-    id: Date.now().toString(36),
+    id: `${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`,
     ts: new Date().toISOString(),
-    ip: req.ip || req.headers["x-forwarded-for"] || "unknown",
-    text: text.trim(),
+    ip: req.ip || "unknown",
+    text: cleanText,
     likes: 0,
   };
 
   const list = loadFeedback();
   list.unshift(feedback);
+  if (list.length > MAX_FEEDBACK_ENTRIES) list.length = MAX_FEEDBACK_ENTRIES;
   saveFeedback(list);
 
   // Notify HA
   if (cfg?.layout?.notifyEntity && cfg.haUrl && cfg.token) {
-    try {
-      const domain = cfg.layout.notifyEntity.split(".")[0];
-      const service = cfg.layout.notifyEntity.split(".")[1];
-      const shortText = text.length > 100 ? text.substring(0, 97) + "..." : text;
+    const parts = String(cfg.layout.notifyEntity).split(".");
+    if (parts.length === 2 && IDENTIFIER_RE.test(parts[0]) && IDENTIFIER_RE.test(parts[1])) {
+      try {
+        const [domain, service] = parts;
+        const shortText = cleanText.length > 100 ? cleanText.substring(0, 97) + "..." : cleanText;
 
-      await fetch(`${cfg.haUrl}/api/services/${domain}/${service}`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ 
-          title: "New Dashboard Feedback", 
-          message: `From ${feedback.ip}: ${shortText}` 
-        }),
-      });
-    } catch (e) {
-      console.warn("Feedback notification failed:", e.message);
+        await fetch(`${cfg.haUrl}/api/services/${domain}/${service}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${cfg.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: "New Dashboard Feedback",
+            message: `From ${feedback.ip}: ${shortText}`,
+          }),
+        });
+      } catch (e) {
+        console.warn("Feedback notification failed:", e.message);
+      }
     }
   }
 
   res.json({ ok: true });
 });
-
 
 // ── Public: guestbook ─────────────────────────────────────────────────────────
 app.get("/api/public/guestbook", (req, res) => {
@@ -277,7 +399,7 @@ app.get("/api/public/guestbook", (req, res) => {
   res.json(list.map(({ ip: _ip, ...rest }) => rest));
 });
 
-app.post("/api/public/guestbook/:id/like", (req, res) => {
+app.post("/api/public/guestbook/:id/like", likeLimiter, (req, res) => {
   const list = loadFeedback();
   const entry = list.find(f => f.id === req.params.id);
   if (!entry) return res.status(404).json({ error: "Not found" });
@@ -296,20 +418,22 @@ app.get("/api/admin/layout", requireAdmin, (req, res) => {
 // ── Admin: status ─────────────────────────────────────────────────────────────
 app.get("/api/admin/status", requireAdmin, (req, res) => {
   const cfg = loadConfig();
-  if (!cfg?.haUrl) return res.json({ configured: false });
-  const bgUpload   = cfg.layout?.bgUpload || "";
+  if (!cfg?.haUrl) return res.json({ configured: false, adminTokenRequired: Boolean(ADMIN_TOKEN) });
+  const bgUpload   = cfg.layout?.bgUpload ? path.basename(String(cfg.layout.bgUpload)) : "";
   const resolvedBg = bgUpload ? `/uploads/${bgUpload}` : (cfg.layout?.bgImage || "");
   res.json({
-    configured:    true,
-    haUrl:         cfg.haUrl,
-    itemCount:     cfg.layout?.items?.length || 0,
-    title:         cfg.layout?.title  || "Home",
-    font:          cfg.layout?.font   || "",
-    bgImage:       cfg.layout?.bgImage || "",
-    bgUpload:      bgUpload,
-    resolvedBg:    resolvedBg,
-    analyticsCode: cfg.layout?.analyticsCode || "",
-    backupCron:    cfg.backupCron || "off",
+    configured:         true,
+    adminTokenRequired: Boolean(ADMIN_TOKEN),
+    haUrl:              cfg.haUrl,
+    itemCount:          cfg.layout?.items?.length || 0,
+    title:              cfg.layout?.title  || "Home",
+    font:               cfg.layout?.font   || "",
+    bgImage:            cfg.layout?.bgImage || "",
+    bgUpload:           bgUpload,
+    resolvedBg:         resolvedBg,
+    analyticsCode:      cfg.layout?.analyticsCode || "",
+    notifyEntity:       cfg.layout?.notifyEntity || "",
+    backupCron:         cfg.backupCron || "off",
   });
 });
 
@@ -320,30 +444,51 @@ app.get("/api/admin/export", requireAdmin, (req, res) => {
   const { token: _omit, ...safe } = cfg;
   const ts = new Date().toISOString().slice(0, 10);
   res.setHeader("Content-Type", "application/json");
-  res.setHeader("Content-Disposition", `attachment; filename="ha-public-dash-${ts}.json"`);
+  res.setHeader("Content-Disposition", `attachment; filename="dashiboddi-${ts}.json"`);
   res.send(JSON.stringify(safe, null, 2));
 });
 
 // ── Admin: import config ──────────────────────────────────────────────────────
-app.post("/api/admin/import", requireAdmin, uploadJson.single("config"), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "No file received" });
-  let imported;
-  try {
-    imported = JSON.parse(req.file.buffer.toString("utf8"));
-  } catch {
-    return res.status(400).json({ error: "Invalid JSON" });
-  }
-  const current = loadConfig() || {};
-  // Merge: keep existing token, overwrite everything else
-  const merged = {
-    ...imported,
-    token: current.token,        // never overwrite the live token from import
-    haUrl: imported.haUrl || current.haUrl,
-  };
-  saveConfig(merged);
-  // Re-apply cron if imported one
-  if (merged.backupCron) applyCron(merged.backupCron);
-  res.json({ ok: true, itemCount: merged.layout?.items?.length || 0 });
+app.post("/api/admin/import", requireAdmin, (req, res) => {
+  uploadJson.single("config")(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message });
+    if (!req.file) return res.status(400).json({ error: "No file received" });
+    let imported;
+    try {
+      imported = JSON.parse(req.file.buffer.toString("utf8"));
+    } catch {
+      return res.status(400).json({ error: "Invalid JSON" });
+    }
+    if (!imported || typeof imported !== "object" || Array.isArray(imported)) {
+      return res.status(400).json({ error: "Invalid config structure" });
+    }
+    const current = loadConfig() || {};
+    const importedLayout = (imported.layout && typeof imported.layout === "object")
+      ? {
+          ...imported.layout,
+          items: Array.isArray(imported.layout.items) ? imported.layout.items : [],
+          bgUpload: imported.layout.bgUpload ? path.basename(String(imported.layout.bgUpload)) : "",
+        }
+      : current.layout;
+
+    // Preserve live token AND never redirect an existing token to a different haUrl
+    const safeHaUrl = current.token && current.haUrl
+      ? current.haUrl
+      : (parseHttpUrl(imported.haUrl) ? imported.haUrl.replace(/\/$/, "") : current.haUrl);
+
+    const merged = {
+      haUrl:           safeHaUrl,
+      token:           current.token,
+      layout:          importedLayout,
+      exposedEntities: Array.isArray(imported.exposedEntities)
+        ? imported.exposedEntities
+        : (importedLayout?.items || []).filter(i => i.type === "entity"),
+      backupCron:      imported.backupCron !== undefined ? String(imported.backupCron) : current.backupCron,
+    };
+    saveConfig(merged);
+    if (merged.backupCron) applyCron(merged.backupCron);
+    res.json({ ok: true, itemCount: merged.layout?.items?.length || 0 });
+  });
 });
 
 // ── Admin: manual backup now ──────────────────────────────────────────────────
@@ -360,16 +505,20 @@ app.get("/api/admin/backups", requireAdmin, (req, res) => {
 
 // ── Admin: download a backup ──────────────────────────────────────────────────
 app.get("/api/admin/backups/:filename", requireAdmin, (req, res) => {
-  const file = path.join(BACKUPS_DIR, path.basename(req.params.filename));
+  const name = path.basename(req.params.filename);
+  if (!BACKUP_FILE_RE.test(name)) return res.status(400).json({ error: "Invalid filename" });
+  const file = path.join(BACKUPS_DIR, name);
   if (!fs.existsSync(file)) return res.status(404).json({ error: "Not found" });
-  res.setHeader("Content-Disposition", `attachment; filename="${path.basename(file)}"`);
+  res.setHeader("Content-Disposition", `attachment; filename="${name}"`);
   res.setHeader("Content-Type", "application/json");
   res.sendFile(file);
 });
 
 // ── Admin: delete a backup ────────────────────────────────────────────────────
 app.delete("/api/admin/backups/:filename", requireAdmin, (req, res) => {
-  const file = path.join(BACKUPS_DIR, path.basename(req.params.filename));
+  const name = path.basename(req.params.filename);
+  if (!BACKUP_FILE_RE.test(name)) return res.status(400).json({ error: "Invalid filename" });
+  const file = path.join(BACKUPS_DIR, name);
   if (!fs.existsSync(file)) return res.status(404).json({ error: "Not found" });
   fs.unlinkSync(file);
   res.json({ ok: true });
@@ -379,15 +528,16 @@ app.delete("/api/admin/backups/:filename", requireAdmin, (req, res) => {
 app.get("/api/public/layout", async (req, res) => {
   const cfg    = loadConfig();
   const layout = cfg?.layout || { items: [], gridCols: 3 };
-  const bgUpload   = layout.bgUpload || "";
+  const bgUpload   = layout.bgUpload ? path.basename(String(layout.bgUpload)) : "";
   const resolvedBg = bgUpload ? `/uploads/${bgUpload}` : (layout.bgImage || "");
   if (!layout.items.length) {
-    const { analyticsCode: _a, ...safe } = layout;
+    const { analyticsCode: _a, notifyEntity: _n, ...safe } = layout;
     return res.json({ ...safe, resolvedBg });
   }
   const entityItems = layout.items.filter(i => (i.type === "entity" || i.type === "gauge") && i.entity_id);
   const subEntities = layout.items.filter(i => i.sub_entity_id).map(i => i.sub_entity_id);
-  const allNeededIds = [...new Set([...entityItems.map(e => e.entity_id), ...subEntities])];
+  const allNeededIds = [...new Set([...entityItems.map(e => e.entity_id), ...subEntities])]
+    .filter(eid => ENTITY_ID_RE.test(String(eid)));
 
   try {
     const states = await Promise.all(
@@ -414,7 +564,7 @@ app.get("/api/public/layout", async (req, res) => {
       }
       return processed;
     });
-    const { analyticsCode: _s, ...safeLayout } = layout;
+    const { analyticsCode: _s, notifyEntity: _n, ...safeLayout } = layout;
     res.json({ ...safeLayout, resolvedBg, items });
   } catch (err) {
     res.status(502).json({ error: err.message });
@@ -422,15 +572,18 @@ app.get("/api/public/layout", async (req, res) => {
 });
 
 // ── Public: trigger action ────────────────────────────────────────────────────
-app.post("/api/public/action/:entity_id", async (req, res) => {
+app.post("/api/public/action/:entity_id", actionLimiter, async (req, res) => {
   const cfg = loadConfig();
   if (!cfg?.haUrl) return res.status(503).json({ error: "Not configured" });
   const { entity_id } = req.params;
+  if (!ENTITY_ID_RE.test(entity_id)) return res.status(400).json({ error: "Invalid entity_id" });
   const allItems = cfg?.layout?.items || cfg?.exposedEntities || [];
   const exposed  = allItems.find(e => e.entity_id === entity_id);
   if (!exposed) return res.status(403).json({ error: "Entity not exposed" });
-  const domain      = entity_id.split(".")[0];
+  const domain = entity_id.split(".")[0];
+  if (READONLY_DOMAINS.has(domain)) return res.status(403).json({ error: "Entity is read-only" });
   const service     = exposed.service || "toggle";
+  if (!IDENTIFIER_RE.test(service)) return res.status(400).json({ error: "Invalid service" });
   const serviceData = exposed.service_data || { entity_id };
   try {
     const r = await fetch(`${cfg.haUrl}/api/services/${domain}/${service}`, {
@@ -448,7 +601,8 @@ app.post("/api/public/action/:entity_id", async (req, res) => {
 app.post("/api/admin/expose", requireAdmin, (req, res) => {
   const cfg = loadConfig();
   if (!cfg?.haUrl) return res.status(401).json({ error: "Not configured" });
-  const { entities } = req.body;
+  const { entities } = req.body || {};
+  if (!Array.isArray(entities)) return res.status(400).json({ error: "entities must be an array" });
   cfg.exposedEntities  = entities;
   cfg.layout           = cfg.layout || {};
   cfg.layout.items     = entities.map(e => ({ ...e, type: "entity" }));
@@ -459,7 +613,7 @@ app.post("/api/admin/expose", requireAdmin, (req, res) => {
 app.get("/api/public/entities", async (req, res) => {
   const cfg   = loadConfig();
   const items = cfg?.layout?.items || cfg?.exposedEntities || [];
-  const entityItems = items.filter(i => !i.type || i.type === "entity");
+  const entityItems = items.filter(i => (!i.type || i.type === "entity") && ENTITY_ID_RE.test(String(i.entity_id || "")));
   if (!entityItems.length) return res.json([]);
   try {
     const states = await Promise.all(
@@ -495,5 +649,5 @@ app.use("/", express.static("/app/frontend"));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () =>
-  console.log(`HA-Public-Dash on :${PORT} | admin token: ${ADMIN_TOKEN ? "set" : "none"} | cron: ${loadConfig()?.backupCron || "off"}`)
+  console.log(`Dashiboddi on :${PORT} | admin token: ${ADMIN_TOKEN ? "set" : "none"} | cron: ${loadConfig()?.backupCron || "off"}`)
 );

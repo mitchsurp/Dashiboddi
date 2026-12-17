@@ -1,12 +1,12 @@
 {
-  "name": "ha-public-dash-backend",
-  "version": "1.0.0",
+  "name": "dashiboddi-backend",
+  "version": "1.1.0",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
   "dependencies": {
-    "cors": "^2.8.5",
-    "express": "^4.18.2",
-    "multer": "^1.4.5-lts.1",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "multer": "^2.0.2",
     "node-cron": "^3.0.3",
     "node-fetch": "^3.3.2"
   }

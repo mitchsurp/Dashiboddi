@@ -1,16 +1,22 @@
-version: "3.9"
-
 services:
-  ha-public-dash:
-    build: .
-    container_name: ha-public-dash
+  dashiboddi:
+    image: ghcr.io/mitchsurp/dashiboddi:latest
+    # To build locally instead of pulling from GHCR, uncomment below:
+    # build: .
+    container_name: dashiboddi
     restart: unless-stopped
     ports:
       - "3002:3000"      # Change left side to remap host port, e.g. "8080:3000"
     volumes:
-      - ha-public-dash-data:/data   # Persists HA credentials + entity config
+      - dashiboddi-data:/data   # Persists HA credentials, layout config, uploads & backups
     environment:
       - NODE_ENV=production
+      # Strongly recommended for any public-facing deployment:
+      # - ADMIN_TOKEN=replace-with-a-long-random-secret
+      # Set to 1 if running behind a reverse proxy (Nginx Proxy Manager, Traefik, Cloudflare):
+      # - TRUST_PROXY=1
+      # Optional: allow cross-origin API calls from a single explicit origin only
+      # - CORS_ORIGIN=https://your-domain.example
 
 volumes:
-  ha-public-dash-data:
+  dashiboddi-data:

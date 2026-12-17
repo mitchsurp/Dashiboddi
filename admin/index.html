@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HA-Public-Dash · Admin</title>
+<title>Dashiboddi · Admin</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=Roboto:wght@300;400;500;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css">
@@ -418,7 +418,7 @@
 </head>
 <body>
 <header>
-  <span class="logo">HA-Public-Dash</span>
+  <span class="logo">Dashiboddi</span>
   <h1>/ admin</h1>
   <div class="header-spacer"></div>
   <button class="mode-toggle" id="mode-toggle" onclick="toggleMode()" title="Toggle dark/light mode">☀️</button>
@@ -428,12 +428,15 @@
 <!-- Step 1: Connect -->
 <div class="panel" id="connect-panel">
   <div class="panel-title"><span class="step-num">1</span>Connect to Home Assistant</div>
+  <label>Admin Token <span style="font-size:10px;color:var(--muted)">(required if <code>ADMIN_TOKEN</code> env var is set)</span></label>
+  <input type="password" id="admin-token-field" placeholder="leave blank if ADMIN_TOKEN is not set">
   <label>Home Assistant URL</label>
   <input type="url" id="ha-url" placeholder="http://homeassistant.local:8123">
   <label>Long-Lived Access Token</label>
   <input type="password" id="ha-token" placeholder="eyJ0eXAiOiJ...">
-  <div style="display:flex;gap:10px;align-items:center">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
     <button class="primary" onclick="connect()">Connect &amp; Load Entities</button>
+    <button class="secondary" id="unlock-btn" onclick="unlockAdmin()" style="display:none">🔓 Unlock Saved Config</button>
     <span id="connect-status"></span>
   </div>
 </div>
@@ -477,7 +480,7 @@
     <div class="bg-tab" id="tab-none" onclick="setBgTab('none')">None</div>
   </div>
   <div class="bg-zone" id="bg-upload-zone">
-    <input type="file" id="bg-file" accept="image/*" onchange="uploadBg(this)">
+    <input type="file" id="bg-file" accept="image/jpeg,image/png,image/webp,image/gif,image/avif" onchange="uploadBg(this)">
     <span class="upload-status" id="upload-status"></span>
     <img class="bg-preview" id="bg-preview" src="" alt="background preview">
   </div>
@@ -496,16 +499,10 @@
   <hr class="div" style="margin-top:14px">
   <div class="notice">
     <strong>🔒 Admin Security</strong><br>
-    The admin panel has no login by default — it relies on <strong>network access control</strong>.<br>
-    <strong>Recommended:</strong> block <code>/admin</code> and <code>/api/admin/*</code> at your reverse proxy so only your local network can reach them.<br><br>
+    Always set <code>ADMIN_TOKEN=your-strong-secret</code> in your container environment AND block both <code>/admin</code> and <code>/api/admin</code> at your reverse proxy for public-facing deployments.<br><br>
+    <strong>Nginx Proxy Manager tip:</strong> add Custom Locations for <code>/admin</code> and <code>/api/admin</code> (<strong>no</strong> trailing <code>/*</code> — Nginx treats <code>*</code> literally!) with <code>return 403;</code> in Advanced.<br><br>
     <strong>Nginx example:</strong><br>
-    <code>location ~ ^/(admin|api/admin) { allow 192.168.0.0/16; allow 10.0.0.0/8; deny all; }</code><br><br>
-    <strong>Optional extra layer:</strong> set <code>ADMIN_TOKEN=your-secret</code> in <code>docker-compose.yml</code> under <code>environment:</code>.
-    The admin UI will send it automatically once you set it here too:
-    <br><br>
-    <label style="color:inherit">Admin Token (optional — matches ADMIN_TOKEN env var)</label>
-    <input type="password" id="admin-token-field" placeholder="leave blank if not set"
-      style="background:rgba(0,0,0,.25);border-color:rgba(245,158,11,.3);color:var(--notice-text);margin-top:4px">
+    <code>location ~ ^/(admin|api/admin) { allow 192.168.0.0/16; allow 10.0.0.0/8; deny all; }</code>
   </div>
 
   <hr class="div" style="margin-top:12px">
@@ -542,7 +539,7 @@
 
   <label>Export Config <span style="font-size:10px;color:var(--muted)">(downloads JSON — access token excluded)</span></label>
   <div style="margin-bottom:16px">
-    <button class="secondary" onclick="exportConfig()">⬇ Download ha-public-dash.json</button>
+    <button class="secondary" onclick="exportConfig()">⬇ Download dashiboddi.json</button>
   </div>
 
   <label>Import Config <span style="font-size:10px;color:var(--muted)">(merges layout into current install — token is never overwritten)</span></label>
@@ -623,8 +620,26 @@
 </div>
 <script>
 let allEntities = [], selected = new Set(), layoutItems = [], dragSrc = null;
-let bgMode = 'upload', uploadedFilename = '', adminToken = '';
+let bgMode = 'upload', uploadedFilename = '';
+const ADMIN_TOKEN_KEY = 'dashiboddi_admin_token';
+let adminToken = sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
 let currentColorMode = 'dark';
+
+function syncAdminToken() {
+  const field = document.getElementById('admin-token-field');
+  if (field) {
+    adminToken = field.value.trim();
+    if (adminToken) sessionStorage.setItem(ADMIN_TOKEN_KEY, adminToken);
+    else sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  }
+  return adminToken;
+}
+
+function adminHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
+  return headers;
+}
 
 // ── Color mode ────────────────────────────────────────────────────────────────
 function selectMode(mode) {
@@ -655,21 +670,23 @@ async function uploadBg(input) {
   const prev = document.getElementById('bg-preview');
   st.textContent = 'Uploading…';
   const fd = new FormData(); fd.append('bg', file);
-  const headers = {};
-  if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
+  syncAdminToken();
   try {
-    const r = await fetch('/api/admin/upload-bg', { method: 'POST', headers, body: fd });
+    const r = await fetch('/api/admin/upload-bg', { method: 'POST', headers: adminHeaders(), body: fd });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error);
     uploadedFilename = d.filename;
     prev.src = d.url; prev.classList.add('show');
-    st.innerHTML = `<span class="pill ok">✓ uploaded → ${d.url}</span>`;
+    st.innerHTML = `<span class="pill ok">✓ uploaded → ${esc(d.url)}</span>`;
   } catch(e) {
-    st.innerHTML = `<span class="pill err">✗ ${e.message}</span>`;
+    st.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
   }
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  const tokenField = document.getElementById('admin-token-field');
+  if (tokenField && adminToken) tokenField.value = adminToken;
+  tokenField?.addEventListener('input', syncAdminToken);
   const urlInput = document.getElementById('bg-image');
   const urlPrev  = document.getElementById('bg-url-preview');
   urlInput?.addEventListener('input', () => {
@@ -684,9 +701,9 @@ async function loadNotifyServices() {
   const sel = document.getElementById('notify-entity');
   const currentVal = sel.value;
   sel.innerHTML = '<option value="">Loading...</option>';
-  const headers = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
   try {
-    const r = await fetch('/api/admin/services', { headers });
+    const r = await fetch('/api/admin/services', { headers: adminHeaders() });
+    if (!r.ok) throw new Error('Failed to load services');
     const data = await r.json();
     const notifyDomain = data.find(d => d.domain === 'notify');
     sel.innerHTML = '<option value="">(None)</option>';
@@ -705,15 +722,29 @@ async function loadNotifyServices() {
   }
 }
 
+async function unlockAdmin() {
+  syncAdminToken();
+  await autoLoad();
+}
+
 // ── Auto-load ─────────────────────────────────────────────────────────────────
 async function autoLoad() {
   try {
-    const r = await fetch('/api/admin/status');
+    const r = await fetch('/api/admin/status', { headers: adminHeaders() });
+    if (r.status === 401) {
+      document.getElementById('unlock-btn').style.display = 'inline-block';
+      document.getElementById('connect-status').innerHTML = '<span class="pill err">🔒 Admin token required — enter ADMIN_TOKEN above</span>';
+      return;
+    }
     const s = await r.json();
-    if (!s.configured) return;
+    document.getElementById('unlock-btn').style.display = 'none';
+    if (!s.configured) {
+      document.getElementById('connect-status').innerHTML = '';
+      return;
+    }
     document.getElementById('ha-url').value = s.haUrl;
     document.getElementById('ha-token').placeholder = '●●●●●●● (saved — leave blank to keep)';
-    document.getElementById('connect-status').innerHTML = `<span class="pill ok">✓ connected · ${s.itemCount} items saved</span>`;
+    document.getElementById('connect-status').innerHTML = `<span class="pill ok">✓ connected · ${Number(s.itemCount) || 0} items saved</span>`;
     
     // Load notify services first so we can select the correct one
     await loadNotifyServices();
@@ -727,7 +758,7 @@ async function autoLoad() {
       uploadedFilename = s.bgUpload;
       const prev = document.getElementById('bg-preview');
       prev.src = s.resolvedBg; prev.classList.add('show');
-      document.getElementById('upload-status').innerHTML = `<span class="pill ok">✓ using uploaded: ${s.resolvedBg}</span>`;
+      document.getElementById('upload-status').innerHTML = `<span class="pill ok">✓ using uploaded: ${esc(s.resolvedBg)}</span>`;
       setBgTab('upload');
     } else if (s.bgImage) {
       document.getElementById('bg-image').value = s.bgImage;
@@ -746,7 +777,7 @@ async function autoLoad() {
     await loadFeedbackList();
     await loadEntities();
 
-    const lr = await fetch('/api/admin/layout');
+    const lr = await fetch('/api/admin/layout', { headers: adminHeaders() });
     const ld = await lr.json();
     if (ld.colorMode) selectMode(ld.colorMode);
     if (ld.items?.length) {
@@ -763,22 +794,24 @@ async function autoLoad() {
 async function connect() {
   const haUrl = document.getElementById('ha-url').value.trim();
   const token = document.getElementById('ha-token').value.trim();
-  adminToken  = document.getElementById('admin-token-field').value.trim();
+  syncAdminToken();
   const st    = document.getElementById('connect-status');
   st.innerHTML = '<span class="pill">connecting…</span>';
   const body    = token ? { haUrl, token } : { haUrl, useExisting: true };
-  const headers = { 'Content-Type': 'application/json' };
-  if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
   try {
-    const r = await fetch('/api/admin/login', { method: 'POST', headers, body: JSON.stringify(body) });
+    const r = await fetch('/api/admin/login', {
+      method: 'POST',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body)
+    });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error);
-    st.innerHTML = `<span class="pill ok">✓ ${d.message || 'connected'}</span>`;
+    document.getElementById('unlock-btn').style.display = 'none';
+    st.innerHTML = `<span class="pill ok">✓ ${esc(d.message || 'connected')}</span>`;
     document.getElementById('settings-panel').style.display = 'block';
     await loadNotifyServices();
     await loadEntities();
-    const lh = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
-    const lr = await fetch('/api/admin/layout', { headers: lh });
+    const lr = await fetch('/api/admin/layout', { headers: adminHeaders() });
     const ld = await lr.json();
     if (ld.items?.length) {
       layoutItems = ld.items;
@@ -796,17 +829,16 @@ async function connect() {
     await loadBackups();
     await loadFeedbackList();
   } catch(e) {
-    st.innerHTML = `<span class="pill err">✗ ${e.message}</span>`;
+    st.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
   }
 }
 
 async function loadEntities() {
-  const headers = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
-  const r = await fetch('/api/admin/entities', { headers });
+  const r = await fetch('/api/admin/entities', { headers: adminHeaders() });
   allEntities = await r.json();
   const domains = [...new Set(allEntities.map(e => e.entity_id.split('.')[0]))].sort();
   const df = document.getElementById('domain-filter');
-  df.innerHTML = '<option value="">All domains</option>' + domains.map(d => `<option value="${d}">${d}</option>`).join('');
+  df.innerHTML = '<option value="">All domains</option>' + domains.map(d => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
   document.getElementById('entity-panel').style.display = 'block';
   renderEntityPicker();
 }
@@ -823,9 +855,9 @@ function renderEntityPicker() {
   grid.innerHTML = filtered.map(e => {
     const name = e.attributes?.friendly_name || e.entity_id;
     const sel  = selected.has(e.entity_id) ? 'selected' : '';
-    return `<div class="entity-card ${sel}" onclick="toggleEntitySelect('${e.entity_id}')">
-      <div class="entity-id">${e.entity_id}</div>
-      <div class="entity-name">${name} · <em>${e.state}</em></div>
+    return `<div class="entity-card ${sel}" onclick="toggleEntitySelect('${esc(e.entity_id)}')">
+      <div class="entity-id">${esc(e.entity_id)}</div>
+      <div class="entity-name">${esc(name)} · <em>${esc(e.state)}</em></div>
     </div>`;
   }).join('');
   document.getElementById('sel-count').textContent = `${selected.size} selected`;
@@ -1352,7 +1384,14 @@ function renderLayoutEditor() {
   });
 }
 
-function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;'); }
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 function sd(v)  { return typeof v === 'string' ? v : JSON.stringify(v || {}); }
 function ui(id, k, v) { const i = layoutItems.find(x => x.id === id); if (i) i[k] = v; renderVisualEditor(); }
 function syncTxt(key, val) { const el = document.getElementById('ct-' + key); if (el) el.value = val; }
@@ -1395,7 +1434,7 @@ function updateSpanPreviews() {
 async function saveLayout() {
   const st       = document.getElementById('layout-status');
   st.textContent = 'Saving…';
-  adminToken     = document.getElementById('admin-token-field').value.trim();
+  syncAdminToken();
   const gridCols      = parseInt(document.getElementById('grid-cols').value) || 3;
   const title         = document.getElementById('dash-title').value.trim() || 'Home';
   const font          = document.getElementById('dash-font').value;
@@ -1415,8 +1454,7 @@ async function saveLayout() {
     return item;
   });
 
-  const headers = { 'Content-Type': 'application/json' };
-  if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
+  const headers = adminHeaders({ 'Content-Type': 'application/json' });
   try {
     const r = await fetch('/api/admin/layout', {
       method: 'POST', headers,
@@ -1424,9 +1462,9 @@ async function saveLayout() {
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error);
-    st.innerHTML = `<span class="pill ok">✓ ${d.count} items → <a href="/" target="_blank" style="color:var(--accent)">open dashboard</a></span>`;
+    st.innerHTML = `<span class="pill ok">✓ ${Number(d.count) || 0} items → <a href="/" target="_blank" style="color:var(--accent)">open dashboard</a></span>`;
   } catch(e) {
-    st.innerHTML = `<span class="pill err">✗ ${e.message}</span>`;
+    st.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
   }
 }
 
@@ -1466,41 +1504,42 @@ async function saveCron() {
   const st   = document.getElementById('backup-status');
   const expr = document.getElementById('cron-expr').value.trim() || 'off';
   st.textContent = 'Saving…';
-  const headers = { 'Content-Type': 'application/json' };
-  if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
-  const lh = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
-  const lr = await fetch('/api/admin/layout', { headers: lh });
+  syncAdminToken();
+  const lr = await fetch('/api/admin/layout', { headers: adminHeaders() });
   const ld = await lr.json();
   try {
-    const r = await fetch('/api/admin/layout', { method: 'POST', headers, body: JSON.stringify({ ...ld, backupCron: expr }) });
+    const r = await fetch('/api/admin/layout', {
+      method: 'POST',
+      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ ...ld, backupCron: expr })
+    });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error);
-    st.innerHTML = `<span class="pill ok">✓ schedule saved${expr === 'off' ? ': off' : ': ' + expr}</span>`;
+    st.innerHTML = `<span class="pill ok">✓ schedule saved${expr === 'off' ? ': off' : ': ' + esc(expr)}</span>`;
   } catch(e) {
-    st.innerHTML = `<span class="pill err">✗ ${e.message}</span>`;
+    st.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
   }
 }
 
 async function backupNow() {
   const st = document.getElementById('backup-status');
   st.textContent = 'Backing up…';
-  const headers = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
+  syncAdminToken();
   try {
-    const r = await fetch('/api/admin/backup', { method: 'POST', headers });
+    const r = await fetch('/api/admin/backup', { method: 'POST', headers: adminHeaders() });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error);
-    st.innerHTML = `<span class="pill ok">✓ ${d.filename}</span>`;
+    st.innerHTML = `<span class="pill ok">✓ ${esc(d.filename)}</span>`;
     await loadBackups();
   } catch(e) {
-    st.innerHTML = `<span class="pill err">✗ ${e.message}</span>`;
+    st.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
   }
 }
 
 async function loadBackups() {
   const list    = document.getElementById('backup-list');
-  const headers = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
   try {
-    const r       = await fetch('/api/admin/backups', { headers });
+    const r       = await fetch('/api/admin/backups', { headers: adminHeaders() });
     const backups = await r.json();
     if (!backups.length) {
       list.innerHTML = '<span style="font-size:12px;color:var(--muted);font-family:var(--mono)">No backups yet</span>';
@@ -1509,26 +1548,27 @@ async function loadBackups() {
     list.innerHTML = backups.map(b => {
       const kb = (b.size / 1024).toFixed(1);
       const dt = new Date(b.modified).toLocaleString();
+      const fn = esc(b.filename);
       return `<div class="backup-row">
-        <span class="bname" title="${b.filename}">${b.filename}</span>
+        <span class="bname" title="${fn}">${fn}</span>
         <span class="bsize">${kb} KB</span>
-        <span class="bsize" style="min-width:130px;text-align:right">${dt}</span>
-        <a href="/api/admin/backups/${b.filename}" download="${b.filename}"
-          ${adminToken ? `onclick="interceptDownload(event,'${b.filename}')"` : ''}>
+        <span class="bsize" style="min-width:130px;text-align:right">${esc(dt)}</span>
+        <a href="/api/admin/backups/${encodeURIComponent(b.filename)}" download="${fn}"
+          ${adminToken ? `onclick="interceptDownload(event,'${fn}')"` : ''}>
           <button class="icon-btn" title="Download">⬇</button></a>
         <button class="icon-btn" style="color:var(--danger)" title="Delete"
-          onclick="deleteBackup('${b.filename}')">✕</button>
+          onclick="deleteBackup('${fn}')">✕</button>
       </div>`;
     }).join('');
   } catch(e) {
-    list.innerHTML = `<span class="pill err">✗ ${e.message}</span>`;
+    list.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
   }
 }
 
 async function interceptDownload(ev, filename) {
   if (!adminToken) return;
   ev.preventDefault();
-  const r    = await fetch(`/api/admin/backups/${filename}`, { headers: { 'Authorization': `Bearer ${adminToken}` } });
+  const r    = await fetch(`/api/admin/backups/${encodeURIComponent(filename)}`, { headers: adminHeaders() });
   const blob = await r.blob();
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement('a');
@@ -1538,8 +1578,7 @@ async function interceptDownload(ev, filename) {
 
 async function deleteBackup(filename) {
   if (!confirm(`Delete ${filename}?`)) return;
-  const headers = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
-  await fetch(`/api/admin/backups/${filename}`, { method: 'DELETE', headers });
+  await fetch(`/api/admin/backups/${encodeURIComponent(filename)}`, { method: 'DELETE', headers: adminHeaders() });
   await loadBackups();
 }
 
@@ -1547,9 +1586,8 @@ async function deleteBackup(filename) {
 async function loadFeedbackList() {
   const list    = document.getElementById('feedback-list');
   if (!list) return;
-  const headers = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
   try {
-    const r = await fetch('/api/admin/feedback', { headers });
+    const r = await fetch('/api/admin/feedback', { headers: adminHeaders() });
     const items = await r.json();
     if (!items.length) {
       list.innerHTML = '<span style="font-size:12px;color:var(--muted);font-family:var(--mono)">No feedback yet</span>';
@@ -1557,39 +1595,39 @@ async function loadFeedbackList() {
     }
     list.innerHTML = items.map(f => {
       const dt = new Date(f.ts).toLocaleString();
-      const likes = f.likes || 0;
+      const likes = Number(f.likes) || 0;
       return `<div class="backup-row" style="flex-direction:column;align-items:flex-start;gap:4px;padding:12px">
         <div style="display:flex;width:100%;justify-content:space-between;align-items:center">
-          <span class="bsize" style="color:var(--accent)">${f.ip} · ${dt}</span>
-          <button class="icon-btn" style="color:var(--danger)" title="Delete" onclick="deleteFeedback('${f.id}')">✕</button>
+          <span class="bsize" style="color:var(--accent)">${esc(f.ip)} · ${esc(dt)}</span>
+          <button class="icon-btn" style="color:var(--danger)" title="Delete" onclick="deleteFeedback('${esc(f.id)}')">✕</button>
         </div>
         <div style="font-size:12px;line-height:1.4;color:var(--text);white-space:pre-wrap;word-break:break-word">${esc(f.text)}</div>
         <div style="font-size:11px;color:var(--muted)">♥ ${likes} ${likes === 1 ? 'heart' : 'hearts'}</div>
       </div>`;
     }).join('');
   } catch(e) {
-    list.innerHTML = `<span class="pill err">✗ ${e.message}</span>`;
+    list.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
   }
 }
 
 async function deleteFeedback(id) {
   if (!confirm('Delete this feedback?')) return;
-  const headers = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
   try {
-    await fetch(`/api/admin/feedback/${id}`, { method: 'DELETE', headers });
+    await fetch(`/api/admin/feedback/${encodeURIComponent(id)}`, { method: 'DELETE', headers: adminHeaders() });
     loadFeedbackList();
   } catch(e) { alert(e.message); }
 }
 
 function exportConfig() {
+  syncAdminToken();
   if (adminToken) {
-    fetch('/api/admin/export', { headers: { 'Authorization': `Bearer ${adminToken}` } })
+    fetch('/api/admin/export', { headers: adminHeaders() })
       .then(r => r.blob())
       .then(blob => {
         const url = URL.createObjectURL(blob);
         const a   = document.createElement('a');
         const dt  = new Date().toISOString().slice(0, 10);
-        a.href = url; a.download = `ha-public-dash-${dt}.json`; a.click();
+        a.href = url; a.download = `dashiboddi-${dt}.json`; a.click();
         URL.revokeObjectURL(url);
       });
   } else {
@@ -1602,16 +1640,16 @@ async function importConfig() {
   const st   = document.getElementById('import-status');
   if (!file) { st.textContent = 'Select a file first'; return; }
   st.textContent = 'Importing…';
-  const fd      = new FormData(); fd.append('config', file);
-  const headers = adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {};
+  syncAdminToken();
+  const fd = new FormData(); fd.append('config', file);
   try {
-    const r = await fetch('/api/admin/import', { method: 'POST', headers, body: fd });
+    const r = await fetch('/api/admin/import', { method: 'POST', headers: adminHeaders(), body: fd });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error);
-    st.innerHTML = `<span class="pill ok">✓ imported ${d.itemCount} items — reload to see changes</span>`;
-    setTimeout(() => window.location.reload(), 2000);
+    st.innerHTML = `<span class="pill ok">✓ imported ${Number(d.itemCount) || 0} items — reloading…</span>`;
+    setTimeout(() => window.location.reload(), 1500);
   } catch(e) {
-    st.innerHTML = `<span class="pill err">✗ ${e.message}</span>`;
+    st.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
   }
 }
 </script>
