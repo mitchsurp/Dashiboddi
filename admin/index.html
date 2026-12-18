@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Dashiboddi · Admin</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=Roboto:wght@300;400;500;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css">
@@ -489,6 +490,23 @@
     <img class="bg-preview" id="bg-url-preview" src="" alt="url preview">
   </div>
 
+  <!-- Favicon -->
+  <label style="margin-top:12px">Favicon <span style="font-size:10px;color:var(--muted)">(browser tab icon — defaults to Dashiboddi monogram)</span></label>
+  <div class="bg-tabs">
+    <div class="bg-tab" id="fav-tab-upload" onclick="setFaviconTab('upload')">Upload Icon</div>
+    <div class="bg-tab" id="fav-tab-url" onclick="setFaviconTab('url')">External URL</div>
+    <div class="bg-tab active" id="fav-tab-default" onclick="setFaviconTab('default')">Default</div>
+  </div>
+  <div class="bg-zone" id="fav-upload-zone" style="display:none">
+    <input type="file" id="favicon-file" accept="image/png,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/webp,image/gif,image/avif" onchange="uploadFavicon(this)">
+    <span class="upload-status" id="favicon-upload-status"></span>
+    <img class="bg-preview" id="favicon-preview" src="" alt="favicon preview" style="width:40px;height:40px;object-fit:contain;border-radius:8px">
+  </div>
+  <div class="bg-zone" id="fav-url-zone" style="display:none">
+    <input type="url" id="favicon-url" placeholder="https://… or /uploads/favicon.png">
+    <img class="bg-preview" id="favicon-url-preview" src="" alt="favicon url preview" style="width:40px;height:40px;object-fit:contain;border-radius:8px">
+  </div>
+
   <hr class="div">
   <label>Color Mode <span style="font-size:10px;color:var(--muted)">(applied to dashboard and admin)</span></label>
   <div class="mode-row">
@@ -621,6 +639,7 @@
 <script>
 let allEntities = [], selected = new Set(), layoutItems = [], dragSrc = null;
 let bgMode = 'upload', uploadedFilename = '';
+let faviconMode = 'default', uploadedFaviconFilename = '';
 const ADMIN_TOKEN_KEY = 'dashiboddi_admin_token';
 let adminToken = sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
 let currentColorMode = 'dark';
@@ -664,6 +683,37 @@ function setBgTab(mode) {
   document.getElementById('bg-url-zone').style.display    = mode === 'url'    ? 'flex' : 'none';
 }
 
+// ── Favicon tab switching & upload ────────────────────────────────────────────
+function setFaviconTab(mode) {
+  faviconMode = mode;
+  ['upload','url','default'].forEach(m => {
+    document.getElementById('fav-tab-' + m)?.classList.toggle('active', m === mode);
+  });
+  const uz = document.getElementById('fav-upload-zone');
+  const rz = document.getElementById('fav-url-zone');
+  if (uz) uz.style.display = mode === 'upload' ? 'flex' : 'none';
+  if (rz) rz.style.display = mode === 'url'    ? 'flex' : 'none';
+}
+
+async function uploadFavicon(input) {
+  const file = input.files[0]; if (!file) return;
+  const st   = document.getElementById('favicon-upload-status');
+  const prev = document.getElementById('favicon-preview');
+  st.textContent = 'Uploading…';
+  const fd = new FormData(); fd.append('favicon', file);
+  syncAdminToken();
+  try {
+    const r = await fetch('/api/admin/upload-favicon', { method: 'POST', headers: adminHeaders(), body: fd });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    uploadedFaviconFilename = d.filename;
+    prev.src = d.url; prev.classList.add('show');
+    st.innerHTML = `<span class="pill ok">✓ uploaded → ${esc(d.url)}</span>`;
+  } catch(e) {
+    st.innerHTML = `<span class="pill err">✗ ${esc(e.message)}</span>`;
+  }
+}
+
 async function uploadBg(input) {
   const file = input.files[0]; if (!file) return;
   const st   = document.getElementById('upload-status');
@@ -693,6 +743,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const v = urlInput.value.trim();
     if (v) { urlPrev.src = v; urlPrev.classList.add('show'); }
     else urlPrev.classList.remove('show');
+  });
+  const favUrlInput = document.getElementById('favicon-url');
+  const favUrlPrev  = document.getElementById('favicon-url-preview');
+  favUrlInput?.addEventListener('input', () => {
+    const v = favUrlInput.value.trim();
+    if (v) { favUrlPrev.src = v; favUrlPrev.classList.add('show'); }
+    else favUrlPrev.classList.remove('show');
   });
   autoLoad();
 });
@@ -767,6 +824,21 @@ async function autoLoad() {
       setBgTab('url');
     } else {
       setBgTab('none');
+    }
+
+    if (s.faviconUpload) {
+      uploadedFaviconFilename = s.faviconUpload;
+      const fprev = document.getElementById('favicon-preview');
+      fprev.src = s.resolvedFavicon; fprev.classList.add('show');
+      document.getElementById('favicon-upload-status').innerHTML = `<span class="pill ok">✓ using uploaded: ${esc(s.resolvedFavicon)}</span>`;
+      setFaviconTab('upload');
+    } else if (s.faviconUrl) {
+      document.getElementById('favicon-url').value = s.faviconUrl;
+      const fp = document.getElementById('favicon-url-preview');
+      fp.src = s.faviconUrl; fp.classList.add('show');
+      setFaviconTab('url');
+    } else {
+      setFaviconTab('default');
     }
 
     document.getElementById('settings-panel').style.display = 'block';
@@ -1445,6 +1517,10 @@ async function saveLayout() {
   if (bgMode === 'upload') bgUpload = uploadedFilename;
   else if (bgMode === 'url') bgImage = document.getElementById('bg-image').value.trim();
 
+  let faviconUrl = '', faviconUpload = '';
+  if (faviconMode === 'upload') faviconUpload = uploadedFaviconFilename;
+  else if (faviconMode === 'url') faviconUrl = document.getElementById('favicon-url').value.trim();
+
   const payload = layoutItems.map(item => {
     if (item.type === 'entity') {
       let sd2 = item.service_data;
@@ -1458,7 +1534,7 @@ async function saveLayout() {
   try {
     const r = await fetch('/api/admin/layout', {
       method: 'POST', headers,
-      body: JSON.stringify({ items: payload, gridCols, title, font, bgImage, bgUpload, analyticsCode, colorMode: currentColorMode, notifyEntity })
+      body: JSON.stringify({ items: payload, gridCols, title, font, bgImage, bgUpload, faviconUrl, faviconUpload, analyticsCode, colorMode: currentColorMode, notifyEntity })
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error);

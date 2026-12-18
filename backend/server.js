@@ -87,6 +87,11 @@ const ALLOWED_IMAGE_MIMES = new Map([
   ["image/gif",  ".gif"],
   ["image/avif", ".avif"],
 ]);
+const ALLOWED_FAVICON_MIMES = new Map([
+  ...ALLOWED_IMAGE_MIMES,
+  ["image/x-icon", ".ico"],
+  ["image/vnd.microsoft.icon", ".ico"],
+]);
 const ENTITY_ID_RE   = /^[a-z0-9_]+\.[a-z0-9_]+$/i;
 const IDENTIFIER_RE  = /^[a-z0-9_]+$/i;
 const BACKUP_FILE_RE = /^backup_[0-9TZ-]+\.json$/;
@@ -100,6 +105,37 @@ function parseHttpUrl(raw) {
   } catch {
     return null;
   }
+}
+
+function escapeHtmlAttr(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function resolveFavicon(layout) {
+  const favUpload = layout?.faviconUpload ? path.basename(String(layout.faviconUpload)) : "";
+  if (favUpload) return `/uploads/${favUpload}`;
+  const rawUrl = String(layout?.faviconUrl || "").trim();
+  if (rawUrl) {
+    if (rawUrl.startsWith("/") && !rawUrl.startsWith("//")) return rawUrl;
+    const parsed = parseHttpUrl(rawUrl);
+    if (parsed) return parsed.href;
+  }
+  return "/favicon.svg";
+}
+
+function faviconMimeForPath(href) {
+  const clean = String(href || "").split("?")[0].toLowerCase();
+  if (clean.endsWith(".svg")) return "image/svg+xml";
+  if (clean.endsWith(".ico")) return "image/x-icon";
+  if (clean.endsWith(".png")) return "image/png";
+  if (clean.endsWith(".webp")) return "image/webp";
+  if (clean.endsWith(".gif")) return "image/gif";
+  if (clean.endsWith(".jpg") || clean.endsWith(".jpeg")) return "image/jpeg";
+  return "";
 }
 
 // ── Feedback helpers ──────────────────────────────────────────────────────────
@@ -127,6 +163,23 @@ const uploadImg = multer({
     ALLOWED_IMAGE_MIMES.has(file.mimetype)
       ? cb(null, true)
       : cb(new Error("Only JPEG, PNG, WebP, GIF, and AVIF images are allowed")),
+});
+
+// ── Multer: favicon uploads (safe raster/ICO formats only — no SVG) ───────────
+const faviconStorage = multer.diskStorage({
+  destination: (_, __, cb) => cb(null, UPLOADS_DIR),
+  filename:    (_, file, cb) => {
+    const ext = ALLOWED_FAVICON_MIMES.get(file.mimetype) || ".png";
+    cb(null, `favicon_${Date.now()}${ext}`);
+  },
+});
+const uploadFavicon = multer({
+  storage:    faviconStorage,
+  limits:     { fileSize: 2 * 1024 * 1024, files: 1 },
+  fileFilter: (_, file, cb) =>
+    ALLOWED_FAVICON_MIMES.has(file.mimetype)
+      ? cb(null, true)
+      : cb(new Error("Only PNG, ICO, JPEG, WebP, GIF, and AVIF favicons are allowed")),
 });
 
 // ── Multer: import JSON uploads ───────────────────────────────────────────────
@@ -248,6 +301,23 @@ app.post("/api/admin/upload-bg", requireAdmin, (req, res) => {
   });
 });
 
+// ── Admin: upload favicon ─────────────────────────────────────────────────────
+app.post("/api/admin/upload-favicon", requireAdmin, (req, res) => {
+  uploadFavicon.single("favicon")(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message });
+    if (!req.file) return res.status(400).json({ error: "No file received" });
+    const cfg = loadConfig() || {};
+    if (cfg.layout?.faviconUpload) {
+      const safeOld = path.basename(String(cfg.layout.faviconUpload));
+      if (safeOld && safeOld !== req.file.filename && safeOld.startsWith("favicon_")) {
+        const old = path.join(UPLOADS_DIR, safeOld);
+        if (fs.existsSync(old)) fs.unlinkSync(old);
+      }
+    }
+    res.json({ ok: true, url: `/uploads/${req.file.filename}`, filename: req.file.filename });
+  });
+});
+
 // ── Admin: login ──────────────────────────────────────────────────────────────
 app.post("/api/admin/login", adminLoginLimiter, requireAdmin, async (req, res) => {
   const { haUrl, token, useExisting } = req.body || {};
@@ -312,7 +382,7 @@ app.get("/api/admin/services", requireAdmin, async (req, res) => {
 app.post("/api/admin/layout", requireAdmin, (req, res) => {
   const cfg = loadConfig();
   if (!cfg?.haUrl) return res.status(401).json({ error: "Not configured" });
-  const { items, gridCols, title, font, bgImage, bgUpload, analyticsCode, backupCron, colorMode, notifyEntity } = req.body || {};
+  const { items, gridCols, title, font, bgImage, bgUpload, faviconUrl, faviconUpload, analyticsCode, backupCron, colorMode, notifyEntity } = req.body || {};
   const safeItems = Array.isArray(items) ? items : [];
   cfg.layout = {
     items:         safeItems,
@@ -321,6 +391,8 @@ app.post("/api/admin/layout", requireAdmin, (req, res) => {
     font:          String(font || ""),
     bgImage:       String(bgImage || ""),
     bgUpload:      bgUpload ? path.basename(String(bgUpload)) : "",
+    faviconUrl:    String(faviconUrl || ""),
+    faviconUpload: faviconUpload ? path.basename(String(faviconUpload)) : "",
     analyticsCode: String(analyticsCode || ""),
     colorMode:     colorMode === "light" ? "light" : "dark",
     notifyEntity:  String(notifyEntity || ""),
@@ -419,8 +491,10 @@ app.get("/api/admin/layout", requireAdmin, (req, res) => {
 app.get("/api/admin/status", requireAdmin, (req, res) => {
   const cfg = loadConfig();
   if (!cfg?.haUrl) return res.json({ configured: false, adminTokenRequired: Boolean(ADMIN_TOKEN) });
-  const bgUpload   = cfg.layout?.bgUpload ? path.basename(String(cfg.layout.bgUpload)) : "";
-  const resolvedBg = bgUpload ? `/uploads/${bgUpload}` : (cfg.layout?.bgImage || "");
+  const bgUpload        = cfg.layout?.bgUpload ? path.basename(String(cfg.layout.bgUpload)) : "";
+  const resolvedBg      = bgUpload ? `/uploads/${bgUpload}` : (cfg.layout?.bgImage || "");
+  const faviconUpload   = cfg.layout?.faviconUpload ? path.basename(String(cfg.layout.faviconUpload)) : "";
+  const resolvedFavicon = resolveFavicon(cfg.layout);
   res.json({
     configured:         true,
     adminTokenRequired: Boolean(ADMIN_TOKEN),
@@ -431,6 +505,9 @@ app.get("/api/admin/status", requireAdmin, (req, res) => {
     bgImage:            cfg.layout?.bgImage || "",
     bgUpload:           bgUpload,
     resolvedBg:         resolvedBg,
+    faviconUrl:         cfg.layout?.faviconUrl || "",
+    faviconUpload:      faviconUpload,
+    resolvedFavicon:    resolvedFavicon,
     analyticsCode:      cfg.layout?.analyticsCode || "",
     notifyEntity:       cfg.layout?.notifyEntity || "",
     backupCron:         cfg.backupCron || "off",
@@ -468,6 +545,7 @@ app.post("/api/admin/import", requireAdmin, (req, res) => {
           ...imported.layout,
           items: Array.isArray(imported.layout.items) ? imported.layout.items : [],
           bgUpload: imported.layout.bgUpload ? path.basename(String(imported.layout.bgUpload)) : "",
+          faviconUpload: imported.layout.faviconUpload ? path.basename(String(imported.layout.faviconUpload)) : "",
         }
       : current.layout;
 
@@ -528,11 +606,12 @@ app.delete("/api/admin/backups/:filename", requireAdmin, (req, res) => {
 app.get("/api/public/layout", async (req, res) => {
   const cfg    = loadConfig();
   const layout = cfg?.layout || { items: [], gridCols: 3 };
-  const bgUpload   = layout.bgUpload ? path.basename(String(layout.bgUpload)) : "";
-  const resolvedBg = bgUpload ? `/uploads/${bgUpload}` : (layout.bgImage || "");
+  const bgUpload        = layout.bgUpload ? path.basename(String(layout.bgUpload)) : "";
+  const resolvedBg      = bgUpload ? `/uploads/${bgUpload}` : (layout.bgImage || "");
+  const resolvedFavicon = resolveFavicon(layout);
   if (!layout.items.length) {
     const { analyticsCode: _a, notifyEntity: _n, ...safe } = layout;
-    return res.json({ ...safe, resolvedBg });
+    return res.json({ ...safe, resolvedBg, resolvedFavicon });
   }
   const entityItems = layout.items.filter(i => (i.type === "entity" || i.type === "gauge") && i.entity_id);
   const subEntities = layout.items.filter(i => i.sub_entity_id).map(i => i.sub_entity_id);
@@ -565,7 +644,7 @@ app.get("/api/public/layout", async (req, res) => {
       return processed;
     });
     const { analyticsCode: _s, notifyEntity: _n, ...safeLayout } = layout;
-    res.json({ ...safeLayout, resolvedBg, items });
+    res.json({ ...safeLayout, resolvedBg, resolvedFavicon, items });
   } catch (err) {
     res.status(502).json({ error: err.message });
   }
@@ -634,12 +713,22 @@ app.get("/api/public/entities", async (req, res) => {
 app.get("/api/health", (_, res) => res.json({ ok: true }));
 
 // ── Static ────────────────────────────────────────────────────────────────────
+app.get("/favicon.ico", (req, res) => {
+  const cfg = loadConfig();
+  res.redirect(302, resolveFavicon(cfg?.layout));
+});
+
 app.use("/admin", express.static("/app/admin"));
 
 app.get("/", (req, res) => {
-  const cfg           = loadConfig();
-  const analyticsCode = cfg?.layout?.analyticsCode || "";
+  const cfg             = loadConfig();
+  const analyticsCode   = cfg?.layout?.analyticsCode || "";
+  const resolvedFavicon = resolveFavicon(cfg?.layout);
+  const favMime         = faviconMimeForPath(resolvedFavicon);
+  const favTypeAttr     = favMime ? ` type="${favMime}"` : "";
+  const faviconTag      = `<link id="site-favicon" rel="icon"${favTypeAttr} href="${escapeHtmlAttr(resolvedFavicon)}">`;
   let html = fs.readFileSync("/app/frontend/index.html", "utf8");
+  html = html.replace("<!-- FAVICON_PLACEHOLDER -->", faviconTag);
   html = html.replace("<!-- ANALYTICS_PLACEHOLDER -->", analyticsCode);
   res.setHeader("Content-Type", "text/html");
   res.send(html);

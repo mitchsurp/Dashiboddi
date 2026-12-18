@@ -19,7 +19,7 @@
 
 - **✨ Visual WYSIWYG Editor**: Click cards to edit properties in real-time with a live preview.
 - **🎨 Lovelace Aesthetic**: Closely matches Home Assistant's native design language, including Light and Dark modes.
-- **🏷️ Material Design Icons & Custom Images**: Full `@mdi/font` icon support, solid color swatches, and custom card images served from `/data/uploads/`.
+- **🏷️ Material Design Icons, Custom Images & Favicons**: Full `@mdi/font` icon support, solid color swatches, custom card images served from `/data/uploads/`, and a configurable site favicon (upload or external URL, defaulting to Dashiboddi's geometric **D** monogram).
 - **💬 Feedback & Guestbook**: Let visitors leave feedback and heart guestbook entries, with rate limiting, persistent storage, and optional Home Assistant push notifications.
 - **📦 Zero External Databases**: All configuration, feedback, backups, and uploads are stored locally in `/data`.
 - **🔄 Backup & Transfer**: Manual and scheduled cron backups (with HA tokens stripped) plus one-click JSON export/import for migrating between installs.
@@ -143,6 +143,7 @@ location ~ ^/(admin|api/admin)(/|$) {
 ├── admin/
 │   └── index.html         # WYSIWYG Admin Interface
 ├── frontend/
+│   ├── favicon.svg        # Default Dashiboddi geometric "D" monogram favicon
 │   └── index.html         # Public Lovelace-style Dashboard
 ├── .github/workflows/
 │   └── docker-publish.yml # Builds & pushes ghcr.io/mitchsurp/dashiboddi:latest

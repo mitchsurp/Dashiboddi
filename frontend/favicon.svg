@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1b1f27"/>
+      <stop offset="100%" stop-color="#0f1116"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2a3140"/>
+      <stop offset="100%" stop-color="#1e2430"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer dark rounded badge -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#2c3342" stroke-width="2"/>
+  <!-- Left vertical card forming stem of the geometric D -->
+  <rect x="14" y="13" width="10" height="38" rx="4.5" fill="url(#accent)"/>
+  <!-- Right curved D frame constructed as bold geometric dashboard arch -->
+  <path d="M 28 13 H 34 C 44.5 13 51 20.5 51 32 C 51 43.5 44.5 51 34 51 H 28 C 26.3 51 25 49.7 25 48 V 42.5 C 25 41.4 25.9 40.5 27 40.5 H 33.5 C 38.2 40.5 41 37.1 41 32 C 41 26.9 38.2 23.5 33.5 23.5 H 27 C 25.9 23.5 25 22.6 25 21.5 V 16 C 25 14.3 26.3 13 28 13 Z" fill="url(#accent)"/>
+  <!-- Inner mini dashboard tile accent inside the D counter -->
+  <rect x="28" y="27.5" width="9" height="9" rx="3" fill="url(#card)" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2"/>
+</svg>

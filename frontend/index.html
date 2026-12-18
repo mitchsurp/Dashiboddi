@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Dashiboddi</title>
+<!-- FAVICON_PLACEHOLDER -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Roboto:wght@300;400;500;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/css/materialdesignicons.min.css">
@@ -862,6 +863,23 @@ function applyMeta(data) {
   const bg = safeUrl(data.resolvedBg || data.bgImage || '');
   document.body.style.backgroundImage = bg ? `url('${bg.replace(/'/g, "\\'")}')` : '';
   document.body.classList.toggle('has-bg', !!bg);
+  const fav = safeUrl(data.resolvedFavicon || '/favicon.svg');
+  if (fav) {
+    let link = document.getElementById('site-favicon') || document.querySelector("link[rel~='icon']");
+    if (!link) {
+      link = document.createElement('link');
+      link.id = 'site-favicon';
+      link.rel = 'icon';
+      document.head.appendChild(link);
+    }
+    if (link.getAttribute('href') !== fav) {
+      link.setAttribute('href', fav);
+      if (fav.toLowerCase().endsWith('.svg')) link.type = 'image/svg+xml';
+      else if (fav.toLowerCase().endsWith('.ico')) link.type = 'image/x-icon';
+      else if (fav.toLowerCase().endsWith('.png')) link.type = 'image/png';
+      else link.removeAttribute('type');
+    }
+  }
   applyMode(data.colorMode);
 }
 
